@@ -40,9 +40,24 @@ const DEFAULT_SESSION_KEY = '__default__';
  */
 const NEW_SESSION_SENTINEL = '__new__';
 
+/** Messages and new posts older than this are not delivered by the catch-up; replaying a days-old request would be more surprising than useful. */
+const CATCH_UP_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+/** Upper bound of pages (100 messages each) read per thread in one catch-up. */
+const CATCH_UP_MAX_PAGES = 5;
+/** How long a recovered post waits for its IDE session to be created before the next one is sent, so the FIFO in pendingNewSessionThreads pairs each reply with the right post. */
+const CATCH_UP_POST_TIMEOUT_MS = 120_000;
+/** Grace period after an IDE window connects before catching up, so several windows reconnecting together are all there to compete for ownership. */
+const IDE_CONNECT_DEBOUNCE_MS = 5_000;
+/** handledPosts keeps only this many recent ids. */
+const MAX_HANDLED_POSTS = 500;
+
 interface ThreadMapFile {
   /** sessionId (or DEFAULT_SESSION_KEY) -> Discord thread id. */
   threads: Record<string, string>;
+  /** thread id -> id of the newest message the catch-up no longer needs to look at. */
+  lastForwarded?: Record<string, string>;
+  /** User-created forum posts already turned into a new-session request (or rejected), most recent last. */
+  handledPosts?: string[];
 }
 
 /**
@@ -89,6 +104,23 @@ export class DiscordBot {
    * for it.
    */
   private readonly pendingNewSessionThreads: string[] = [];
+  /**
+   * Catch-up state. Discord doesn't replay gateway events missed while the
+   * bot was offline (Mac asleep/off, daemon restarting), and the hub doesn't
+   * replay events broadcast while no IDE window was connected. Without this,
+   * a post or message sent in either window was silently lost.
+   */
+  private lastForwarded: Record<string, string> = {};
+  private handledPosts: string[] = [];
+  /** Posts being turned into a session right now (live event and catch-up can race on the same post). */
+  private readonly postsInProgress = new Set<string>();
+  /** Message ids already forwarded, so the live handler and a concurrent catch-up never deliver one twice. */
+  private readonly forwardedMessageIds = new Set<string>();
+  /** Threads already told "IDE offline" since the last catch-up, so a burst of messages gets one notice. */
+  private readonly offlineNoticeThreads = new Set<string>();
+  private catchUpRunning = false;
+  private catchUpAgain = false;
+  private ideConnectTimer: NodeJS.Timeout | null = null;
   /**
    * Thread lookups/creations in flight, keyed like threadMap. Hub events are
    * handled concurrently (fire-and-forget), so a burst of events for a
@@ -154,6 +186,7 @@ export class DiscordBot {
       this.threadMapPath = resolve(home, configuredMapPath);
     }
     this.threadMap = this.loadThreadMap();
+    this.loadCatchUpState();
 
     this.client = new Client({
       intents: [
@@ -181,7 +214,16 @@ export class DiscordBot {
           for (const event of buffered) {
             void this.handleHubEvent(event);
           }
+          this.requestCatchUp('startup');
         });
+    });
+
+    // A gateway reconnect that had to start a new session (long sleep, long
+    // outage) does not replay what was sent meanwhile; a successful resume
+    // does, so only ShardReady needs a catch-up. The first ShardReady comes
+    // with ClientReady, before the map is ready, and is skipped here.
+    this.client.on(Events.ShardReady, () => {
+      if (this.threadMapReady) this.requestCatchUp('gateway reconnect');
     });
 
     this.client.on(Events.MessageCreate, (message) => void this.handleMessage(message));
@@ -193,6 +235,14 @@ export class DiscordBot {
     this.hub.onEvent = (event) => void this.handleHubEvent(event);
     this.hub.onApprovalResolved = (info) => void this.handleApprovalResolved(info);
     this.hub.onLocalSessions = () => void this.reconcileThreadTitles();
+    this.hub.onIdeConnected = () => {
+      if (this.ideConnectTimer) clearTimeout(this.ideConnectTimer);
+      this.ideConnectTimer = setTimeout(() => {
+        this.ideConnectTimer = null;
+        this.requestCatchUp('IDE connected');
+      }, IDE_CONNECT_DEBOUNCE_MS);
+      this.ideConnectTimer.unref?.();
+    };
   }
 
   async start(): Promise<void> {
@@ -202,6 +252,7 @@ export class DiscordBot {
   async stop(): Promise<void> {
     for (const entry of this.typingTimers.values()) clearInterval(entry.timer);
     this.typingTimers.clear();
+    if (this.ideConnectTimer) clearTimeout(this.ideConnectTimer);
     await this.client.destroy();
   }
 
@@ -215,20 +266,60 @@ export class DiscordBot {
     if (!channel.isThread()) return; // only thread replies are chat input; the forum channel's top level is just a list of posts
     if (channel.parentId !== this.config.DISCORD_FORUM_CHANNEL_ID) return;
 
-    const sessionId = this.sessionIdForThread(channel.id);
-    if (sessionId === undefined) return; // a thread we don't recognize (e.g. created manually) — ignore
+    const sessionKey = this.sessionIdForThread(channel.id);
+    if (sessionKey === undefined) return; // a thread we don't recognize (e.g. created manually) — ignore
 
-    const text = message.content.trim();
-    const { images, audios } = splitAttachments(message);
+    await this.forwardToSession(channel, sessionKey, [message]);
+  }
+
+  /**
+   * Sends one or more user messages of a session thread as a single prompt
+   * (several at once only when the catch-up delivers what piled up while
+   * offline; separate prompts would hit "a prompt is already in-flight").
+   * `messages` must be oldest first. When no IDE window is connected the
+   * messages are left pending, not marked forwarded, so the catch-up that
+   * runs when a window connects delivers them.
+   */
+  private async forwardToSession(thread: ThreadChannel, sessionKey: string, messages: Message[]): Promise<boolean> {
+    const fresh = messages.filter((m) => !this.forwardedMessageIds.has(m.id));
+    if (fresh.length === 0) return false;
+
+    const isDefault = sessionKey === DEFAULT_SESSION_KEY;
+    // The default chat is answered by the daemon's own kiro-cli session; only
+    // IDE sessions need a connected window.
+    if (!isDefault && !this.hub.hasIdeConnection()) {
+      if (!this.offlineNoticeThreads.has(thread.id)) {
+        this.offlineNoticeThreads.add(thread.id);
+        await thread
+          .send('⏳ O Kiro IDE não está conectado agora. Entrego esta mensagem assim que ele reconectar.')
+          .catch(() => {});
+      }
+      return false;
+    }
+
+    for (const m of fresh) this.rememberForwarded(m.id);
+    this.advanceWatermark(thread.id, fresh[fresh.length - 1]!.id);
+
+    const text = fresh
+      .map((m) => m.content.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const images: MessageAttachment[] = [];
+    const audios: MessageAttachment[] = [];
+    for (const m of fresh) {
+      const split = splitAttachments(m);
+      images.push(...split.images);
+      audios.push(...split.audios);
+    }
     // An image-only or audio-only message (no caption) is still a valid
     // prompt — don't drop it just because the text is empty.
-    if (!text && images.length === 0 && audios.length === 0) return;
+    if (!text && images.length === 0 && audios.length === 0) return false;
 
-    const prompt = await this.buildPromptWithAudio(channel, text, audios);
+    const prompt = await this.buildPromptWithAudio(thread, text, audios);
     // If the whole message was an unusable voice note (nothing to
     // transcribe, no caption, no image), buildPromptWithAudio already
     // explained why in-thread; don't forward an empty prompt.
-    if (!prompt && images.length === 0) return;
+    if (!prompt && images.length === 0) return false;
 
     const eventId = randomUUID();
     this.ownMessageEventIds.add(eventId);
@@ -236,13 +327,9 @@ export class DiscordBot {
     // immediate feedback even before the session emits its first thought /
     // tool call. The interval then keeps it alive until a terminal event
     // arrives; if the session somehow produces nothing, it just fades.
-    if (channel.isThread()) this.startTyping(channel);
-    this.hub.sendUserMessage(
-      prompt,
-      sessionId === DEFAULT_SESSION_KEY ? undefined : sessionId,
-      eventId,
-      images,
-    );
+    this.startTyping(thread);
+    this.hub.sendUserMessage(prompt, isDefault ? undefined : sessionKey, eventId, images);
+    return true;
   }
 
   /**
@@ -458,8 +545,20 @@ export class DiscordBot {
    */
   private async handleThreadCreate(thread: ThreadChannel): Promise<void> {
     if (!this.ready) return;
-    if (thread.parentId !== this.config.DISCORD_FORUM_CHANNEL_ID) return;
-    if (this.sessionIdForThread(thread.id) !== undefined) return; // a thread we already created/track
+    await this.processNewPost(thread, false);
+  }
+
+  /**
+   * Turns a user-created forum post into a new-session request. Shared by
+   * the live ThreadCreate event and the catch-up (`recovered`), and guarded
+   * so the two never send the same post twice. Returns true when the request
+   * was sent to the IDE.
+   */
+  private async processNewPost(thread: ThreadChannel, recovered: boolean): Promise<boolean> {
+    if (thread.parentId !== this.config.DISCORD_FORUM_CHANNEL_ID) return false;
+    if (this.sessionIdForThread(thread.id) !== undefined) return false; // a thread we already created/track
+    if (this.handledPosts.includes(thread.id) || this.postsInProgress.has(thread.id)) return false;
+    this.postsInProgress.add(thread.id);
 
     try {
       const starter = await thread.fetchStarterMessage().catch(() => null);
@@ -473,20 +572,43 @@ export class DiscordBot {
       // session's opening "Sessão local: ..."/"Chat padrão..." message, so
       // any thread whose starter was written by it is never a real user
       // request, regardless of timing.
-      if (starter?.author.id === this.client.user?.id) return;
+      if (starter?.author.id === this.client.user?.id) return false;
+      // Unreadable starter (network blip, deleted message): leave the post
+      // unhandled so a later catch-up can retry it.
+      if (!starter) return false;
+
+      // Without a connected window nobody would create the session; leave
+      // the post unhandled so the catch-up picks it up on reconnect.
+      if (!this.hub.hasIdeConnection()) {
+        if (!this.offlineNoticeThreads.has(thread.id)) {
+          this.offlineNoticeThreads.add(thread.id);
+          await thread
+            .send('⏳ O Kiro IDE não está conectado agora. Crio a sessão assim que ele reconectar.')
+            .catch(() => {});
+        }
+        return false;
+      }
+
+      this.markPostHandled(thread.id);
 
       const text = starter?.content.trim() ?? '';
       const { images, audios } = starter ? splitAttachments(starter) : { images: [], audios: [] };
       if (!text && images.length === 0 && audios.length === 0) {
         await thread.send('⚠️ Não encontrei texto, imagem nem áudio na primeira mensagem deste post — envie o pedido inicial (texto, imagem e/ou áudio) no corpo do post.');
-        return;
+        return false;
+      }
+
+      if (recovered) {
+        await thread
+          .send('↩️ Este post foi criado enquanto o agente estava offline. Criando a sessão agora.')
+          .catch(() => {});
       }
 
       const prompt = await this.buildPromptWithAudio(thread, text, audios);
       if (!prompt && images.length === 0) {
         // The opening message was an untranscribable voice note with no
         // caption/image; buildPromptWithAudio already said why in-thread.
-        return;
+        return false;
       }
 
       this.pendingNewSessionThreads.push(thread.id);
@@ -500,8 +622,12 @@ export class DiscordBot {
       // stop it, so the ids line up.
       this.startTyping(thread);
       this.hub.sendUserMessage(prompt, NEW_SESSION_SENTINEL, eventId, images);
+      return true;
     } catch (err) {
       console.error('[discord] failed to handle new forum post:', err);
+      return false;
+    } finally {
+      this.postsInProgress.delete(thread.id);
     }
   }
 
@@ -511,6 +637,9 @@ export class DiscordBot {
     if (!threadId) return; // no thread was waiting; nothing to map
 
     this.threadMap[realSessionId] = threadId;
+    // The post's starter (same id as the thread) was the prompt itself; any
+    // reply typed before the session existed is newer and gets caught up.
+    if (!this.lastForwarded[threadId]) this.lastForwarded[threadId] = threadId;
     this.saveThreadMap();
 
     const thread = await this.fetchThread(threadId);
@@ -561,6 +690,7 @@ export class DiscordBot {
     });
 
     this.threadMap[key] = created.id;
+    this.lastForwarded[created.id] = created.id;
     this.saveThreadMap();
     return created;
   }
@@ -814,6 +944,167 @@ export class DiscordBot {
     }
   }
 
+  // --- catch-up of what was sent while offline ---
+
+  /** Runs a catch-up now, or once more right after the one in progress. */
+  private requestCatchUp(reason: string): void {
+    if (!this.ready || !this.threadMapReady) return;
+    if (this.catchUpRunning) {
+      this.catchUpAgain = true;
+      return;
+    }
+    this.catchUpRunning = true;
+    void (async () => {
+      try {
+        do {
+          this.catchUpAgain = false;
+          await this.catchUp(reason);
+        } while (this.catchUpAgain);
+      } catch (err) {
+        console.error('[discord] catch-up failed:', err);
+      } finally {
+        this.catchUpRunning = false;
+      }
+    })();
+  }
+
+  /**
+   * Delivers what Discord received while this daemon couldn't act on it:
+   * user messages in session threads newer than the thread's watermark, and
+   * user-created posts that never became a session. Both are bounded by
+   * CATCH_UP_MAX_AGE_MS. Only active threads are scanned; a new message
+   * unarchives its thread, so nothing pending lives in an archived one.
+   */
+  private async catchUp(reason: string): Promise<void> {
+    const botId = this.client.user?.id;
+    if (!botId) return;
+    const forum = await this.client.channels.fetch(this.config.DISCORD_FORUM_CHANNEL_ID).catch(() => null);
+    if (!forum || forum.type !== ChannelType.GuildForum) return;
+
+    const threads = [...(await forum.threads.fetchActive()).threads.values()];
+    const cutoff = Date.now() - CATCH_UP_MAX_AGE_MS;
+    const ideOnline = this.hub.hasIdeConnection();
+    if (ideOnline) this.offlineNoticeThreads.clear();
+
+    let deliveredThreads = 0;
+    let baselined = 0;
+    for (const thread of threads) {
+      const sessionKey = this.sessionIdForThread(thread.id);
+      if (sessionKey === undefined) continue;
+
+      const mark = this.lastForwarded[thread.id];
+      if (!mark) {
+        // A thread mapped before the catch-up existed: start watching from
+        // its current tip instead of replaying its whole history.
+        this.lastForwarded[thread.id] = thread.lastMessageId ?? thread.id;
+        baselined += 1;
+        continue;
+      }
+      if (!thread.lastMessageId || !isNewerSnowflake(thread.lastMessageId, mark)) continue;
+      if (sessionKey !== DEFAULT_SESSION_KEY && !ideOnline) continue;
+
+      const after = await this.fetchMessagesAfter(thread, mark);
+      if (after.length === 0) continue;
+      const pending = after.filter((m) => !m.author.bot && m.createdTimestamp >= cutoff);
+      if (pending.length > 0) {
+        await thread
+          .send(
+            `↩️ Entregando ${pending.length === 1 ? '1 mensagem enviada' : `${pending.length} mensagens enviadas`} enquanto o agente estava offline.`,
+          )
+          .catch(() => {});
+        if (await this.forwardToSession(thread, sessionKey, pending)) deliveredThreads += 1;
+      }
+      // Everything read is settled: delivered, a bot message, or too old.
+      this.advanceWatermark(thread.id, after[after.length - 1]!.id);
+    }
+    if (baselined > 0) this.saveThreadMap();
+
+    let recoveredPosts = 0;
+    if (ideOnline) {
+      const orphans = threads
+        .filter(
+          (t) =>
+            this.sessionIdForThread(t.id) === undefined &&
+            t.ownerId !== botId &&
+            !this.handledPosts.includes(t.id) &&
+            !this.pendingNewSessionThreads.includes(t.id) &&
+            (t.createdTimestamp ?? 0) >= cutoff,
+        )
+        .sort((a, b) => (a.createdTimestamp ?? 0) - (b.createdTimestamp ?? 0));
+      // One at a time: the IDE's "session created" reply isn't tagged with
+      // the post it answers, so overlapping requests could swap mappings.
+      for (const post of orphans) {
+        if (!(await this.processNewPost(post, true))) continue;
+        recoveredPosts += 1;
+        await this.waitForMapping(post.id, CATCH_UP_POST_TIMEOUT_MS);
+      }
+    }
+
+    if (deliveredThreads > 0 || recoveredPosts > 0) {
+      console.log(
+        `[discord] catch-up (${reason}): delivered pending messages to ${deliveredThreads} thread(s), recovered ${recoveredPosts} post(s).`,
+      );
+    }
+  }
+
+  /** Every message of a thread newer than `afterId`, oldest first. */
+  private async fetchMessagesAfter(thread: ThreadChannel, afterId: string): Promise<Message[]> {
+    const all: Message[] = [];
+    let cursor = afterId;
+    for (let page = 0; page < CATCH_UP_MAX_PAGES; page++) {
+      const batch = await thread.messages.fetch({ after: cursor, limit: 100 }).catch(() => null);
+      if (!batch || batch.size === 0) break;
+      const sorted = [...batch.values()].sort((a, b) => compareSnowflakes(a.id, b.id));
+      all.push(...sorted);
+      cursor = sorted[sorted.length - 1]!.id;
+      if (batch.size < 100) break;
+    }
+    return all;
+  }
+
+  private async waitForMapping(threadId: string, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.sessionIdForThread(threadId) !== undefined) return;
+      if (!this.pendingNewSessionThreads.includes(threadId)) return; // creation failed and was reported
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+  }
+
+  private rememberForwarded(messageId: string): void {
+    this.forwardedMessageIds.add(messageId);
+    if (this.forwardedMessageIds.size > 2_000) {
+      const oldest = this.forwardedMessageIds.values().next().value;
+      if (oldest !== undefined) this.forwardedMessageIds.delete(oldest);
+    }
+  }
+
+  private advanceWatermark(threadId: string, messageId: string): void {
+    const current = this.lastForwarded[threadId];
+    if (current && !isNewerSnowflake(messageId, current)) return;
+    this.lastForwarded[threadId] = messageId;
+    this.saveThreadMap();
+  }
+
+  private markPostHandled(threadId: string): void {
+    if (this.handledPosts.includes(threadId)) return;
+    this.handledPosts.push(threadId);
+    if (this.handledPosts.length > MAX_HANDLED_POSTS) {
+      this.handledPosts.splice(0, this.handledPosts.length - MAX_HANDLED_POSTS);
+    }
+    this.saveThreadMap();
+  }
+
+  private loadCatchUpState(): void {
+    try {
+      const parsed = JSON.parse(readFileSync(this.threadMapPath, 'utf8')) as ThreadMapFile;
+      this.lastForwarded = parsed.lastForwarded ?? {};
+      this.handledPosts = parsed.handledPosts ?? [];
+    } catch {
+      // No file yet; start empty.
+    }
+  }
+
   private loadThreadMap(): Record<string, string> {
     try {
       const raw = readFileSync(this.threadMapPath, 'utf8');
@@ -828,7 +1119,11 @@ export class DiscordBot {
     try {
       const dir = dirname(this.threadMapPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      const payload: ThreadMapFile = { threads: this.threadMap };
+      const payload: ThreadMapFile = {
+        threads: this.threadMap,
+        lastForwarded: this.lastForwarded,
+        handledPosts: this.handledPosts,
+      };
       writeFileSync(this.threadMapPath, JSON.stringify(payload, null, 2));
     } catch (err) {
       console.error('[discord] failed to persist thread map:', err);
@@ -867,6 +1162,19 @@ function splitAttachments(message: Message): { images: MessageAttachment[]; audi
     }
   }
   return { images, audios };
+}
+
+// --- snowflake helpers ---
+
+/** Discord ids grow with time; compared as BigInt since they exceed Number precision. */
+function compareSnowflakes(a: string, b: string): number {
+  const x = BigInt(a);
+  const y = BigInt(b);
+  return x === y ? 0 : x > y ? 1 : -1;
+}
+
+function isNewerSnowflake(a: string, b: string): boolean {
+  return compareSnowflakes(a, b) > 0;
 }
 
 // --- formatting helpers ---

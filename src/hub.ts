@@ -137,6 +137,11 @@ export class Hub {
     return this.localSessions;
   }
 
+  /** Whether at least one IDE window is connected; events broadcast with none connected are never delivered (the hub doesn't replay them later). */
+  hasIdeConnection(): boolean {
+    return this.connections.size > 0;
+  }
+
   // --- hooks the daemon (index.ts) wires up for its own fixed session ---
 
   onUserMessage: ((event: HubEvent) => void) | null = null;
@@ -150,6 +155,9 @@ export class Hub {
 
   /** Wired by discordBot.ts: fires each time the periodic ~/.kiro/sessions scan refreshes local session metadata, so Discord can rename its threads to match the title Kiro (re)assigned to a session. */
   onLocalSessions: ((sessions: SessionSummary[]) => void) | null = null;
+
+  /** Wired by discordBot.ts: fires when an IDE window authenticates, so messages that arrived while no window was connected can be delivered. */
+  onIdeConnected: (() => void) | null = null;
 
   // --- connection handling (IDE extensions only) ---
 
@@ -183,6 +191,7 @@ export class Hub {
         if (Array.isArray(msg.workspacePaths)) conn.workspacePaths = msg.workspacePaths.map(String);
         this.connections.add(conn);
         this.send(ws, { v: 1, kind: 'welcome', now: Date.now() });
+        this.onIdeConnected?.();
         return;
       }
 
