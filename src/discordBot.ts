@@ -116,6 +116,8 @@ export class DiscordBot {
   private readonly postsInProgress = new Set<string>();
   /** Message ids already forwarded, so the live handler and a concurrent catch-up never deliver one twice. */
   private readonly forwardedMessageIds = new Set<string>();
+  /** Recovered post -> newest follow-up folded into its opening prompt; becomes the thread's watermark once the session is mapped. */
+  private readonly postWatermarks = new Map<string, string>();
   /** Threads already told "IDE offline" since the last catch-up, so a burst of messages gets one notice. */
   private readonly offlineNoticeThreads = new Set<string>();
   private catchUpRunning = false;
@@ -591,8 +593,28 @@ export class DiscordBot {
 
       this.markPostHandled(thread.id);
 
-      const text = starter?.content.trim() ?? '';
-      const { images, audios } = starter ? splitAttachments(starter) : { images: [], audios: [] };
+      // A recovered post may have follow-ups typed while it had no session.
+      // They go in the opening prompt: sent separately, they would hit the
+      // session mid-turn and fail with "a prompt is already in-flight".
+      const followUps = recovered
+        ? (await this.fetchMessagesAfter(thread, starter.id)).filter(
+            (m) => !m.author.bot && m.createdTimestamp >= Date.now() - CATCH_UP_MAX_AGE_MS,
+          )
+        : [];
+      const opening = [starter, ...followUps];
+      // A follow-up is often the same request resent because the post got no answer.
+      const text = [...new Set(opening.map((m) => m.content.trim()).filter(Boolean))].join('\n\n');
+      const images: MessageAttachment[] = [];
+      const audios: MessageAttachment[] = [];
+      for (const m of opening) {
+        const split = splitAttachments(m);
+        images.push(...split.images);
+        audios.push(...split.audios);
+      }
+      if (followUps.length > 0) {
+        for (const m of followUps) this.rememberForwarded(m.id);
+        this.postWatermarks.set(thread.id, followUps[followUps.length - 1]!.id);
+      }
       if (!text && images.length === 0 && audios.length === 0) {
         await thread.send('⚠️ Não encontrei texto, imagem nem áudio na primeira mensagem deste post — envie o pedido inicial (texto, imagem e/ou áudio) no corpo do post.');
         return false;
@@ -639,7 +661,9 @@ export class DiscordBot {
     this.threadMap[realSessionId] = threadId;
     // The post's starter (same id as the thread) was the prompt itself; any
     // reply typed before the session existed is newer and gets caught up.
-    if (!this.lastForwarded[threadId]) this.lastForwarded[threadId] = threadId;
+    const included = this.postWatermarks.get(threadId);
+    this.postWatermarks.delete(threadId);
+    if (!this.lastForwarded[threadId]) this.lastForwarded[threadId] = included ?? threadId;
     this.saveThreadMap();
 
     const thread = await this.fetchThread(threadId);
